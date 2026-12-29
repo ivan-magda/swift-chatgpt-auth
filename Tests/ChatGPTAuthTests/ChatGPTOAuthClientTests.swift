@@ -1,7 +1,6 @@
+import ChatGPTAuth
 import Foundation
 import Testing
-
-@testable import ChatGPTAuth
 
 @Suite
 struct ChatGPTOAuthClientTests {
@@ -30,27 +29,6 @@ struct ChatGPTOAuthClientTests {
   // MARK: - Device Code
 
   @Test
-  func requestDeviceCodeParsesTheIdentifierCodeAndInterval() async throws {
-    // given
-    let client = makeClient([
-      .ok(
-        httpResult(
-          status: 200,
-          json: #"{"device_auth_id": "dev-123", "user_code": "ABCD-1234", "interval": 7}"#
-        )
-      )
-    ])
-
-    // when
-    let device = try await client.requestDeviceCode(timeout: .seconds(30))
-
-    // then
-    #expect(device.deviceAuthID == "dev-123")
-    #expect(device.userCode == "ABCD-1234")
-    #expect(device.pollInterval == .seconds(7))
-  }
-
-  @Test
   func requestDeviceCodeAcceptsTheUserCodeAliasAndFallsBackToADefaultInterval() async throws {
     // given: the vendor's alternate spelling, and no interval to act on
     let client = makeClient([
@@ -62,7 +40,7 @@ struct ChatGPTOAuthClientTests {
 
     // then
     #expect(device.userCode == "WXYZ-0000")
-    #expect(device.pollInterval == ChatGPTProviderMetadata.defaultPollInterval)
+    #expect(device.pollInterval == .seconds(5))
   }
 
   // MARK: - Poll
@@ -95,27 +73,6 @@ struct ChatGPTOAuthClientTests {
   }
 
   @Test
-  func anApprovedPollReturnsTheGrant() async throws {
-    // given
-    let device = ChatGPTDeviceCode(deviceAuthID: "d", userCode: "u", pollInterval: .seconds(5))
-    let client = makeClient([
-      .ok(
-        httpResult(
-          status: 200,
-          json: #"{"authorization_code": "code-abc", "code_verifier": "verifier-xyz"}"#
-        )
-      )
-    ])
-
-    // when
-    let result = try await client.pollOnce(device: device, timeout: .seconds(30))
-
-    // then
-    let grant = ChatGPTAuthorizationGrant(authorizationCode: "code-abc", codeVerifier: "verifier-xyz")
-    #expect(result == .granted(grant))
-  }
-
-  @Test
   func aRejectedPollRedactsTheSubmittedSecretsFromItsDiagnostic() async throws {
     // given: a 400 body that echoes the device-auth id back
     let device = ChatGPTDeviceCode(deviceAuthID: "dev-secret", userCode: "u", pollInterval: .seconds(5))
@@ -135,31 +92,6 @@ struct ChatGPTOAuthClientTests {
     }
     #expect(detail.contains("dev-secret") == false)
     #expect(detail.contains("[redacted]"))
-  }
-
-  // MARK: - Exchange
-
-  @Test
-  func exchangeReturnsAPairWhoseExpiryComesFromTheStatedLifetime() async throws {
-    // given
-    let token = makeJWT(payloadJSON: #"{"sub": "user"}"#)
-    let client = makeClient([
-      .ok(
-        httpResult(
-          status: 200,
-          json: #"{"access_token": "\#(token)", "refresh_token": "refresh-new", "expires_in": 3600}"#
-        )
-      )
-    ])
-    let grant = ChatGPTAuthorizationGrant(authorizationCode: "c", codeVerifier: "v")
-
-    // when
-    let pair = try await client.exchange(grant: grant, timeout: .seconds(30))
-
-    // then
-    #expect(pair.accessToken == token)
-    #expect(pair.refreshToken == "refresh-new")
-    #expect(pair.expiresAt == wallDate.addingTimeInterval(3600))
   }
 
   // MARK: - Refresh
@@ -261,5 +193,4 @@ struct ChatGPTOAuthClientTests {
     // then
     #expect(failure == .throttled(retryAfter: .seconds(20)))
   }
-
 }

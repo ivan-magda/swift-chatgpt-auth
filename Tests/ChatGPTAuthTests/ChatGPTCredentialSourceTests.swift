@@ -1,7 +1,6 @@
+import ChatGPTAuth
 import Foundation
 import Testing
-
-@testable import ChatGPTAuth
 
 @Suite
 struct ChatGPTCredentialSourceTests {
@@ -10,15 +9,16 @@ struct ChatGPTCredentialSourceTests {
   private func makeSource(
     initial: ChatGPTCredential?,
     store: InMemoryTokenStore,
-    oauth: any ChatGPTOAuthRefreshing
+    oauth: any ChatGPTOAuthRefreshing,
+    clock: ManualClock = ManualClock()
   ) -> ChatGPTCredentialSource<ManualClock> {
-    let clock = wallDate
+    let now = wallDate
     return ChatGPTCredentialSource(
       initialCredential: initial,
       store: store,
       oauth: oauth,
-      clock: ManualClock()
-    ) { clock }
+      clock: clock
+    ) { now }
   }
 
   private func fresh() -> ChatGPTCredential {
@@ -50,22 +50,10 @@ struct ChatGPTCredentialSourceTests {
 
     // then
     #expect(authorization.headers["Authorization"] == "Bearer fresh-access")
-    #expect(authorization.generation == ChatGPTCredentialGeneration(value: 1))
-    #expect(await refresher.callCount() == 0)
-  }
-
-  @Test
-  func anAuthorizationCarriesTheTypedTokenAndExpiry() async throws {
-    // given
-    let refresher = ScriptedRefresher([])
-    let source = makeSource(initial: fresh(), store: InMemoryTokenStore(), oauth: refresher)
-
-    // when
-    let authorization = try await source.authorization()
-
-    // then: a non-URLRequest transport reads the bearer and expiry without parsing headers
     #expect(authorization.accessToken == "fresh-access")
     #expect(authorization.expiresAt == wallDate.addingTimeInterval(3600))
+    #expect(authorization.generation == ChatGPTCredentialGeneration(value: 1))
+    #expect(await refresher.callCount() == 0)
   }
 
   @Test
@@ -183,28 +171,6 @@ struct ChatGPTCredentialSourceTests {
   // MARK: - Failure paths
 
   @Test
-  func aRetryableRefreshThatNeverRecoversCoolsDownAndSurfacesTheWait() async throws {
-    // given: transport failures exhaust the attempt budget
-    let refresher = ScriptedRefresher([
-      .failure(.transport(detail: "down")),
-      .failure(.transport(detail: "down")),
-      .failure(.transport(detail: "down"))
-    ])
-    let source = makeSource(initial: expiring(), store: InMemoryTokenStore(), oauth: refresher)
-
-    // when
-    let failure = await captureError(ChatGPTCredentialError.self) {
-      try await source.authorization()
-    }
-
-    // then
-    guard case .temporarilyUnavailable? = failure else {
-      Issue.record("expected temporarilyUnavailable, got \(String(describing: failure))")
-      return
-    }
-  }
-
-  @Test
   func aRejectedGrantLatchesAuthenticationRequired() async throws {
     // given
     let refresher = ScriptedRefresher([.failure(.grantRejected(detail: "revoked"))])
@@ -251,18 +217,24 @@ struct ChatGPTCredentialSourceTests {
   // MARK: - Rejection
 
   @Test
-  func aRejectionOfTheCurrentGenerationForcesTheNextAuthorizationToRefresh() async throws {
+  func rejectAppliesOnlyUntilTheCredentialRotates() async throws {
     // given
     let refresher = ScriptedRefresher([.pair(rotatedPair())])
     let source = makeSource(initial: fresh(), store: InMemoryTokenStore(), oauth: refresher)
 
-    // when
     let first = try await source.authorization()
-    await source.reject(generation: first.generation, disposition: .refresh)
-    let second = try await source.authorization()
+
+    // when: a late 401 for the original generation arrives after the refresh
+    let applied = await source.reject(generation: first.generation, disposition: .refresh)
+    let rotated = try await source.authorization()
+    let stale = await source.reject(generation: first.generation, disposition: .authenticationRequired)
 
     // then
-    #expect(second.headers["Authorization"] == "Bearer new-access")
+    #expect(applied)
+    #expect(rotated.headers["Authorization"] == "Bearer new-access")
+    #expect(rotated.generation != first.generation)
+    #expect(stale == false)
+    #expect(try await source.authorization() == rotated)
     #expect(await refresher.callCount() == 1)
   }
 
@@ -371,33 +343,35 @@ struct ChatGPTCredentialSourceTests {
 
   // MARK: - Cooldown and shutdown
 
-  @Test
-  func aLapsedCooldownStartsAFreshFlightOnTheNextCall() async throws {
+  @Test(arguments: [0, 30])
+  func exhaustedRetriesBlockRefreshUntilTheCooldownExpires(secondsPastCooldown: Int) async throws {
     // given: three transport failures drive a cooldown, then a retry is available
-    let now = wallDate
     let clock = ManualClock()
-    let store = InMemoryTokenStore(expiring())
     let refresher = ScriptedRefresher([
       .failure(.transport(detail: "down")),
       .failure(.transport(detail: "down")),
       .failure(.transport(detail: "down")),
       .pair(rotatedPair())
     ])
-    let source = ChatGPTCredentialSource(
-      initialCredential: expiring(),
-      store: store,
-      oauth: refresher,
-      clock: clock
-    ) { now }
-    _ = await captureError(ChatGPTCredentialError.self) {
+    let source = makeSource(initial: expiring(), store: InMemoryTokenStore(), oauth: refresher, clock: clock)
+
+    // when
+    let failure = await captureError(ChatGPTCredentialError.self) {
+      try await source.authorization()
+    }
+    clock.advance(by: .seconds(29))
+    let duringCooldown = await captureError(ChatGPTCredentialError.self) {
       try await source.authorization()
     }
 
-    // when: time moves past the cooldown ceiling
-    clock.advance(by: .seconds(60))
-    let authorization = try await source.authorization()
+    // then: the next call gets the remaining wait without spending another attempt
+    #expect(failure == .temporarilyUnavailable(retryAfter: .seconds(30), detail: "down"))
+    #expect(duringCooldown == .temporarilyUnavailable(retryAfter: .seconds(1), detail: "down"))
+    #expect(await refresher.callCount() == 3)
 
-    // then
+    // Retry at the deadline or later, when the remaining duration is negative.
+    clock.advance(by: .seconds(1 + secondsPastCooldown))
+    let authorization = try await source.authorization()
     #expect(authorization.headers["Authorization"] == "Bearer new-access")
     #expect(authorization.generation == ChatGPTCredentialGeneration(value: 2))
     #expect(await refresher.callCount() == 4)

@@ -1,60 +1,45 @@
-import Foundation
+import ChatGPTAuth
 import Testing
-
-@testable import ChatGPTAuth
-
-private actor DeviceCodeRecorder {
-  private var reported: ChatGPTDeviceCode?
-
-  func record(_ device: ChatGPTDeviceCode) {
-    reported = device
-  }
-
-  func value() -> ChatGPTDeviceCode? {
-    reported
-  }
-}
 
 @Suite
 struct ChatGPTDeviceAuthorizationTests {
-  private let wallDate = Date(timeIntervalSince1970: 1_700_000_000)
-
-  private func makeAuthorization(
-    _ replies: [ScriptedHTTPClient.Reply]
-  ) -> ChatGPTDeviceAuthorization<ManualClock> {
-    let clock = wallDate
-    let client = ChatGPTOAuthClient(http: ScriptedHTTPClient(replies)) { clock }
-    return ChatGPTDeviceAuthorization(client: client, clock: ManualClock())
-  }
-
   @Test
   func drivesThePollLoopThroughPendingToAGrant() async throws {
     // given
-    let authorization = makeAuthorization([
-      .ok(httpResult(status: 200, json: #"{"device_auth_id": "d", "user_code": "u", "interval": 3}"#)),
+    let clock = ManualClock()
+    let http = ScriptedHTTPClient([
+      .ok(httpResult(status: 200, json: #"{"device_auth_id": "dev-123", "user_code": "ABCD-1234", "interval": 7}"#)),
       .ok(httpResult(status: 403, json: "{}")),
-      .ok(httpResult(status: 200, json: #"{"authorization_code": "ac", "code_verifier": "cv"}"#))
+      .ok(httpResult(status: 200, json: #"{"authorization_code": "code-abc", "code_verifier": "verifier-xyz"}"#))
     ])
-    let recorder = DeviceCodeRecorder()
+    let authorization = ChatGPTDeviceAuthorization(client: ChatGPTOAuthClient(http: http), clock: clock)
 
     // when
-    let grant = try await authorization.authorize { device in
-      await recorder.record(device)
+    let grant = try await confirmation("Device code reported once before polling") { reported in
+      try await authorization.authorize { device in
+        #expect(await http.requestCount() == 1)
+        #expect(device.deviceAuthID == "dev-123")
+        #expect(device.userCode == "ABCD-1234")
+        #expect(device.pollInterval == .seconds(7))
+        reported()
+      }
     }
 
     // then
-    #expect(grant.authorizationCode == "ac")
-    #expect(grant.codeVerifier == "cv")
-    #expect(await recorder.value()?.userCode == "u")
+    #expect(clock.now.offset == .seconds(7))
+    #expect(grant.authorizationCode == "code-abc")
+    #expect(grant.codeVerifier == "verifier-xyz")
   }
 
   @Test
   func endsWithDeadlineExceededOnceTheWindowCloses() async throws {
     // given: a throttle whose delay consumes the entire login window
-    let authorization = makeAuthorization([
+    let clock = ManualClock()
+    let http = ScriptedHTTPClient([
       .ok(httpResult(status: 200, json: #"{"device_auth_id": "d", "user_code": "u", "interval": 3}"#)),
       .ok(httpResult(status: 429, json: "{}", headers: ["Retry-After": "900"]))
     ])
+    let authorization = ChatGPTDeviceAuthorization(client: ChatGPTOAuthClient(http: http), clock: clock)
 
     // when
     let failure = await captureError(ChatGPTOAuthFailure.self) {
@@ -63,5 +48,6 @@ struct ChatGPTDeviceAuthorizationTests {
 
     // then
     #expect(failure == .deadlineExceeded)
+    #expect(clock.now.offset == .seconds(900))
   }
 }

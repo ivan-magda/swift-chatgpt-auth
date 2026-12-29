@@ -1,11 +1,10 @@
+import ChatGPTAuth
 import Foundation
 import Testing
 
 #if canImport(FoundationNetworking)
   import FoundationNetworking
 #endif
-
-@testable import ChatGPTAuth
 
 @Suite
 struct ChatGPTRequestAuthorizationTests {
@@ -40,27 +39,6 @@ struct ChatGPTRequestAuthorizationTests {
   // MARK: - apply(to:)
 
   @Test
-  func applyStampsEveryHeaderOntoTheRequest() throws {
-    // given
-    let authorization = ChatGPTAuthorization(
-      headers: ["Authorization": "Bearer token", "ChatGPT-Account-ID": "account"],
-      redactionValues: ["token"],
-      generation: ChatGPTCredentialGeneration(value: 1),
-      accessToken: "token",
-      expiresAt: wallDate
-    )
-    let url = try #require(apiURL)
-    var request = URLRequest(url: url)
-
-    // when
-    authorization.apply(to: &request)
-
-    // then
-    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer token")
-    #expect(request.value(forHTTPHeaderField: "ChatGPT-Account-ID") == "account")
-  }
-
-  @Test
   func applyRemovesACredentialHeaderTheNewAuthorizationNoLongerCarries() throws {
     // given: a request already authorized by a token that named an account
     let withAccount = ChatGPTAuthorization(
@@ -80,6 +58,8 @@ struct ChatGPTRequestAuthorizationTests {
     let url = try #require(apiURL)
     var request = URLRequest(url: url)
     withAccount.apply(to: &request)
+    #expect(request.value(forHTTPHeaderField: "Authorization") == "Bearer old")
+    #expect(request.value(forHTTPHeaderField: "ChatGPT-Account-ID") == "account")
 
     // when: the rotated token has no safe account claim
     withoutAccount.apply(to: &request)
@@ -176,24 +156,6 @@ struct ChatGPTRequestAuthorizationTests {
     #expect(value == "third-access")
     let next = try await source.authorization()
     #expect(next.accessToken == "third-access")
-  }
-
-  @Test
-  func rejectReportsWhetherTheVerdictWasApplied() async throws {
-    // given
-    let refresher = ScriptedRefresher([.pair(rotatedPair())])
-    let source = makeSource(initial: fresh(), oauth: refresher)
-    let first = try await source.authorization()
-
-    // when: the credential rotates, making the first generation stale
-    let applied = await source.reject(generation: first.generation, disposition: .refresh)
-    let rotated = try await source.authorization()
-    let stale = await source.reject(generation: first.generation, disposition: .authenticationRequired)
-
-    // then
-    #expect(applied == true)
-    #expect(stale == false)
-    #expect(rotated.generation != first.generation)
   }
 
   @Test

@@ -70,19 +70,18 @@ struct ChatGPTWireValuesTests {
 
   @Test
   func safeRemoteDiagnosticRedactsBeforeTruncatingSoASecretCannotSurviveTheCut() {
-    // given: the secret sits at the end, where a truncate-first order would expose its prefix
-    let raw = "padding padding SECRETSECRET"
+    // given: 13 bytes fit the UTF-8 prefix and the marker, but only part of the secret
+    let raw = "é SECRETSECRET!"
 
     // when
     let cleaned = ChatGPTWireValues.safeRemoteDiagnostic(
       raw,
       redacting: ["SECRETSECRET"],
-      maxBytes: 1024
+      maxBytes: 13
     )
 
     // then
-    #expect(cleaned.contains("SECRET") == false)
-    #expect(cleaned.contains("[redacted]"))
+    #expect(cleaned == "é [redacted]")
   }
 
   @Test
