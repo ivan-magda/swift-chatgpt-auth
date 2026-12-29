@@ -1,7 +1,6 @@
+import ChatGPTAuth
 import Foundation
 import Testing
-
-@testable import ChatGPTAuth
 
 @Suite
 struct ChatGPTDeviceLoginTests {
@@ -17,10 +16,13 @@ struct ChatGPTDeviceLoginTests {
     return ChatGPTDeviceLogin(client: client, clock: ManualClock()) { profile }
   }
 
-  @Test
-  func aFullLoginProducesAStoredCredential() async throws {
-    // given
-    let token = makeJWT(payloadJSON: #"{"sub": "user"}"#)
+  @Test(arguments: [
+    #"{"sub": "user"}"#,
+    #"{"exp": 2000000000}"#
+  ])
+  func aFullLoginProducesAStoredCredential(payloadJSON: String) async throws {
+    // given: expires_in sets the lifetime whether the JWT expiry is missing or different
+    let token = makeJWT(payloadJSON: payloadJSON)
     let login = makeLogin([
       .ok(httpResult(status: 200, json: #"{"device_auth_id": "d", "user_code": "u", "interval": 3}"#)),
       .ok(httpResult(status: 200, json: #"{"authorization_code": "ac", "code_verifier": "cv"}"#)),
